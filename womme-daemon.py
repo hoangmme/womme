@@ -230,7 +230,7 @@ def process_deploy(domain, config, trigger_type="Thủ công (mme deploy pull)")
         # release cũ (có thể đã bị xóa) -> request trong khoảng này lẫn code cũ/mới và trả 500.
         # Reload trước health check để health check kiểm tra đúng bản mới.
         run_cmd("wo clean --all")
-        run_cmd("systemctl reload 'php*-fpm' 2>/dev/null || true")
+        run_cmd("systemctl reload 'php*-fpm.service' 2>/dev/null || true")
 
         # 7. Post-switch Health Check
         if health_check:
@@ -245,7 +245,7 @@ def process_deploy(domain, config, trigger_type="Thủ công (mme deploy pull)")
                     run_cmd(f"chown -h {owner}:www-data {tmp_symlink}")
                     run_cmd(f"mv -Tf {tmp_symlink} {symlink_target}")
                     run_cmd("wo clean --all")
-                    run_cmd("systemctl reload 'php*-fpm' 2>/dev/null || true")
+                    run_cmd("systemctl reload 'php*-fpm.service' 2>/dev/null || true")
                     log_message(domain, f"Đã Rollback về bản {current_release}")
                 return False
             else:
@@ -434,7 +434,7 @@ def process_rollback(domain, config):
     owner = get_site_owner(domain)
     run_cmd(f"chown -h {owner}:www-data {symlink_target}")
     run_cmd("wo clean --all")
-    run_cmd("systemctl reload 'php*-fpm' 2>/dev/null || true")
+    run_cmd("systemctl reload 'php*-fpm.service' 2>/dev/null || true")
     
     broken_release = releases[0]
     run_cmd(f"rm -rf {broken_release}")

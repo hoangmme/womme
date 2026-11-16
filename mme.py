@@ -1059,7 +1059,7 @@ def cmd_deploy_rollback(args):
         
     subprocess.run(f"chown -h {owner}:www-data {symlink_target}", shell=True)
     subprocess.run("wo clean --all", shell=True)
-    subprocess.run("systemctl reload 'php*-fpm' 2>/dev/null || true", shell=True)
+    subprocess.run("systemctl reload 'php*-fpm.service' 2>/dev/null || true", shell=True)
     
     # Ghi log
     log_file = f"/var/log/womme/{domain}.log"
@@ -1889,7 +1889,7 @@ def perform_db_sync(wp_root, wp_config, target_wp_root, old_domain, new_domain, 
     subprocess.run(ssh_cmd_base + [f"cd {target_wp_root} && wp elementor flush-css --allow-root 2>/dev/null || true"])
     subprocess.run(ssh_cmd_base + [f"cd {target_wp_root} && wp cache flush --allow-root 2>/dev/null || true"])
     subprocess.run(ssh_cmd_base + ["wo clean --all 2>/dev/null || true"])
-    subprocess.run(ssh_cmd_base + ["systemctl reload 'php*-fpm' 2>/dev/null || true"])
+    subprocess.run(ssh_cmd_base + ["systemctl reload 'php*-fpm.service' 2>/dev/null || true"])
     
     fix_perm = f"chown -R www-data:www-data /var/www/{new_domain} && " \
                f"find /var/www/{new_domain} -type d -exec chmod 755 {{}} \\; && " \
