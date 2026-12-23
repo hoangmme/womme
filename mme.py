@@ -1295,13 +1295,18 @@ def cmd_site_rename(args):
     log_info("Đang chuyển đổi cơ sở dữ liệu siêu tốc...")
     mysql_cmd = ["mysql", "-e", f"SHOW TABLES IN `{old_db}`;", "-s", "--skip-column-names"]
     res = subprocess.run(mysql_cmd, capture_output=True, text=True)
-    tables = [t.strip() for t in res.stdout.strip().split("\\n") if t.strip()]
+    tables = [t.strip() for t in res.stdout.splitlines() if t.strip()]
+    if res.returncode != 0 or not tables:
+        log_error(f"Không đọc được bảng nào trong DB {old_db}. Dừng lại, site cũ được giữ nguyên.")
+        return
     
     if tables:
         subprocess.run(["wp", "db", "reset", "--yes", "--allow-root", f"--path=/var/www/{new_domain}/htdocs"])
         rename_queries = [f"`{old_db}`.`{t}` TO `{new_db}`.`{t}`" for t in tables]
         rename_sql = "RENAME TABLE " + ", ".join(rename_queries) + ";"
-        subprocess.run(["mysql", "-e", rename_sql])
+        if subprocess.run(["mysql", "-e", rename_sql]).returncode != 0:
+            log_error("Chuyển bảng sang DB mới thất bại. Dừng lại, KHÔNG xóa site cũ.")
+            return
 
     # 5. Di chuyển Files (0 bytes disk)
     log_info("Đang di chuyển tệp tin (Instant, 0 bytes disk)...")
