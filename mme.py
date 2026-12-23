@@ -6,11 +6,13 @@ import subprocess
 import argparse
 import sys
 import pwd
+import grp
+import re
 import shutil
 from datetime import datetime
 
 DEPLOY_CONFIG_FILE = "/etc/wo/mme-deploy.json"
-MME_VERSION = "1.2.1"
+MME_VERSION = "1.3.0"
 
 MAINTENANCE_HTML = """<!DOCTYPE html>
 <html lang="vi">
@@ -170,6 +172,526 @@ def ensure_ssh_key(show_deploy_info=True):
             return pub_key
     return ""
 
+# ==================== CÔ LẬP SITE (mỗi site một user Linux + pool PHP-FPM riêng) ====================
+#
+# Mặc định WordOps chạy mọi site bằng www-data: lọt vào một site là ghi/xóa được tất cả.
+# Khi cô lập, PHP của site chạy bằng user riêng và chỉ ghi được trong thư mục của chính nó.
+# /var/www/<domain> và conf/ luôn thuộc root: Nginx nạp conf/nginx/*.conf bằng quyền root.
+
+ISOLATE_STATE_FILE = "/etc/wo/mme-isolate.json"
+ISOLATE_LOCK_FILE = "/run/mme-isolate.lock"
+NGINX_SITES_DIR = "/etc/nginx/sites-available"
+NGINX_COMMON_DIR = "/etc/nginx/common"
+NOT_A_SITE = {"html", "22222", "default"}
+# Thư mục trong wp-content mà PHP vẫn phải ghi được khi site bị khóa (lockon)
+WRITABLE_DIRS = ["uploads", "cache", "upgrade", "ewww", "wflogs", "ai1wm-backups", "wp-rocket-config"]
+DISABLED_FUNCTIONS = "exec,passthru,shell_exec,system,proc_open,popen,pcntl_exec"
+
+class IsolateError(Exception):
+    pass
+
+def load_isolate_state():
+    if not os.path.exists(ISOLATE_STATE_FILE):
+        return {}
+    # Cố ý không nuốt lỗi JSON: coi file hỏng là "chưa cô lập" sẽ trả quyền về www-data
+    with open(ISOLATE_STATE_FILE) as f:
+        return json.load(f)
+
+def save_isolate_state(state):
+    os.makedirs(os.path.dirname(ISOLATE_STATE_FILE), exist_ok=True)
+    tmp = f"{ISOLATE_STATE_FILE}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=4)
+    os.replace(tmp, ISOLATE_STATE_FILE)
+
+def isolated_site(domain):
+    """Thông tin cô lập của site, None nếu site vẫn chạy bằng www-data."""
+    info = load_isolate_state().get(domain)
+    return info if info and info.get("user") else None
+
+def site_owner(domain):
+    """(chủ code, nhóm) đúng cho file của site."""
+    info = isolated_site(domain)
+    if not info:
+        return "www-data", "www-data"
+    return ("root" if info.get("locked") else info["user"]), info["user"]
+
+def domain_of_path(path):
+    parts = os.path.abspath(path).split("/")
+    return parts[3] if len(parts) > 3 and parts[1:3] == ["var", "www"] else None
+
+def fix_owner(domain, path):
+    """Chown một đường dẫn về đúng chủ của site (thay cho www-data gán cứng)."""
+    owner, group = site_owner(domain)
+    subprocess.run(["chown", "-R", f"{owner}:{group}", path], check=False)
+
+def fix_site_permissions(domain):
+    """Đặt lại quyền cho toàn bộ site, kể cả các bản release và shared của mme deploy."""
+    site_dir = f"/var/www/{domain}"
+    info = isolated_site(domain)
+    owner, group = site_owner(domain)
+    writer = info["user"] if info else "www-data"
+
+    trees = [f"{site_dir}/{d}" for d in ("htdocs", "mme-releases", "mme-shared")]
+    trees = [os.path.realpath(t) if os.path.islink(t) else t for t in trees if os.path.exists(t)]
+    trees = [t for t in dict.fromkeys(trees) if t.startswith(f"{site_dir}/")]
+    for tree in trees:
+        subprocess.run(["chown", "-R", f"{owner}:{group}", tree])
+        subprocess.run(["find", tree, "-type", "d", "-exec", "chmod", "755", "{}", "+"])
+        subprocess.run(["find", tree, "-type", "f", "-exec", "chmod", "644", "{}", "+"])
+        # File chứa mật khẩu: site khác trên máy không được đọc
+        subprocess.run(["find", tree, "-type", "f", "(", "-name", "wp-config.php", "-o", "-name", ".env", ")",
+                        "-exec", "chmod", "640", "{}", "+"])
+
+    if owner == "root":
+        extra = info.get("writable", [])
+        for item in [f"wp-content/{d}" for d in WRITABLE_DIRS] + extra:
+            path = os.path.realpath(f"{site_dir}/htdocs/{item}")
+            if os.path.exists(path) and path.startswith(f"{site_dir}/"):
+                subprocess.run(["chown", "-R", f"{writer}:{group}", path])
+        if os.path.isdir(f"{site_dir}/mme-shared"):
+            subprocess.run(["chown", "-R", f"{writer}:{group}", f"{site_dir}/mme-shared"])
+
+    wp_config = f"{site_dir}/wp-config.php"
+    if os.path.isfile(wp_config) and not os.path.islink(wp_config):
+        subprocess.run(["chown", f"{owner}:{group}", wp_config])
+        subprocess.run(["chmod", "640", wp_config])
+
+    subprocess.run(["chown", "root:root", site_dir])
+    subprocess.run(["chmod", "755", site_dir])
+    if os.path.isdir(f"{site_dir}/conf"):
+        subprocess.run(["chown", "-R", "root:root", f"{site_dir}/conf"])
+
+def isolate_username(domain):
+    """web-<domain>, tối đa 32 ký tự. Thêm mã băm khi tên bị cắt hoặc có thể trùng (a-b.com / a.b.com)."""
+    import hashlib
+    slug = re.sub(r"[^a-z0-9]+", "-", domain.lower()).strip("-")
+    name = f"web-{slug}"
+    if len(name) > 32 or "-" in domain:
+        name = f"web-{slug[:19].strip('-')}-{hashlib.sha256(domain.encode()).hexdigest()[:8]}"
+    return name
+
+def fpm_pool_path(php, user):
+    return f"/etc/php/{php}/fpm/pool.d/{user}.conf"
+
+def find_fpm_pools(user):
+    import glob
+    return glob.glob(f"/etc/php/*/fpm/pool.d/{user}.conf")
+
+def detect_site_php(conf_text):
+    """(phiên bản PHP, user đang cô lập hoặc None) đọc từ các dòng include common/... của site."""
+    m = re.search(r"include\s+common/(?:[a-z]+-)?php(\d)(\d+)\.conf;", conf_text)
+    if m:
+        return f"{m[1]}.{m[2]}", None
+    known = {i["user"]: i["php"] for i in load_isolate_state().values() if i.get("user")}
+    for name in re.findall(r"include\s+common/([a-z0-9_-]+)\.conf;", conf_text):
+        for user in (name, name.partition("-")[2]):  # wpfc-<user>.conf hoặc <user>.conf
+            pools = find_fpm_pools(user) if user else []
+            if pools:
+                return pools[0].split("/")[3], user
+            if user in known:
+                return known[user], user
+    return None, None
+
+def list_php_sites():
+    """(các site PHP, các site có index.php nhưng không nhận ra cấu hình PHP)"""
+    sites, unknown = [], []
+    for name in sorted(os.listdir(NGINX_SITES_DIR)) if os.path.isdir(NGINX_SITES_DIR) else []:
+        if name in NOT_A_SITE or not os.path.isdir(f"/var/www/{name}/htdocs"):
+            continue
+        with open(f"{NGINX_SITES_DIR}/{name}", errors="ignore") as f:
+            if detect_site_php(f.read())[0]:
+                sites.append(name)
+            elif os.path.exists(f"/var/www/{name}/htdocs/index.php"):
+                unknown.append(name)
+    return sites, unknown
+
+def render_fpm_pool(domain, info):
+    user = info["user"]
+    lines = [
+        f"; Tạo bởi 'mme site isolate' cho {domain}. Sửa tay sẽ bị ghi đè.",
+        f"[{user}]",
+        f"user = {user}",
+        f"group = {user}",
+        f"listen = /var/run/php/{user}-fpm.sock",
+        "listen.owner = www-data",
+        "listen.group = www-data",
+        "listen.mode = 0660",
+        "pm = ondemand",
+        f"pm.max_children = {info.get('children', 20)}",
+        "pm.process_idle_timeout = 10s",
+        "pm.max_requests = 500",
+        "request_terminate_timeout = 300",
+        "catch_workers_output = yes",
+        f'php_admin_value[open_basedir] = "/var/www/{domain}/:/usr/share/php/:/tmp/:/dev/urandom:/dev/shm:/var/lib/php/sessions/"',
+    ]
+    if not info.get("allow_exec"):
+        lines.append(f'php_admin_value[disable_functions] = "{DISABLED_FUNCTIONS}"')
+    return "\n".join(lines) + "\n"
+
+def render_nginx_includes(conf_text, php, user):
+    """Đổi mọi include common/*-phpNN.conf sang bản riêng của user. Trả về (conf mới, {đường dẫn: nội dung})."""
+    tag = "php" + php.replace(".", "")
+    files = {}
+    # Site đã cô lập: quy về tên gốc trước, để luôn dựng lại từ template WordOps mới nhất
+    conf_text = re.sub(rf"(include\s+common/(?:[a-z]+-)?){re.escape(user)}\.conf;", rf"\g<1>{tag}.conf;", conf_text)
+
+    def swap(m):
+        with open(f"{NGINX_COMMON_DIR}/{m[2]}{tag}.conf") as f:
+            body = f.read()
+        files[f"{NGINX_COMMON_DIR}/{m[2]}{user}.conf"] = re.sub(
+            rf"fastcgi_pass\s+{tag};", f"fastcgi_pass unix:/var/run/php/{user}-fpm.sock;", body)
+        return f"{m[1]}{m[2]}{user}.conf;"
+
+    conf_text = re.sub(rf"(include\s+common/)((?:[a-z]+-)?){tag}\.conf;", swap, conf_text)
+    conf_text = re.sub(rf"fastcgi_pass\s+{tag};", f"fastcgi_pass unix:/var/run/php/{user}-fpm.sock;", conf_text)
+    return conf_text, files
+
+def reload_fpm(php):
+    test = subprocess.run([f"/usr/sbin/php-fpm{php}", "-t"], capture_output=True, text=True)
+    if test.returncode != 0:
+        raise IsolateError(f"Cấu hình PHP-FPM {php} lỗi: {test.stderr.strip()}")
+    if subprocess.run(["systemctl", "reload", f"php{php}-fpm"]).returncode != 0:
+        raise IsolateError(f"Không reload được php{php}-fpm")
+
+def nginx_workers():
+    """PID các worker đang nhận request (bỏ qua worker đang tắt dần)."""
+    res = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True)
+    return {line.split()[0] for line in res.stdout.splitlines()
+            if "nginx: worker process" in line and "shutting down" not in line}
+
+def reload_nginx():
+    """Reload và chờ worker cũ ngừng hẳn: chúng vẫn gửi request vào pool PHP cũ một lúc sau khi reload."""
+    old_workers = nginx_workers()
+    test = subprocess.run(["nginx", "-t"], capture_output=True, text=True)
+    if test.returncode != 0:
+        raise IsolateError(f"Cấu hình Nginx lỗi: {test.stderr.strip()}")
+    if subprocess.run(["systemctl", "reload", "nginx"]).returncode != 0:
+        raise IsolateError("Không reload được nginx")
+    for _ in range(100):
+        if not old_workers & nginx_workers():
+            break
+        time.sleep(0.1)
+    else:
+        raise IsolateError("Nginx không nạp cấu hình mới sau 10 giây.")
+    time.sleep(1)  # request đang dở trên worker cũ
+
+def probe_site(domain):
+    """Mã HTTP trang chủ, gọi thẳng vào máy này và bỏ qua cache. 0 nếu không kết nối được."""
+    for scheme, port in (("https", 443), ("http", 80)):
+        res = subprocess.run(
+            ["curl", "-sk", "-o", "/dev/null", "-w", "%{http_code}", "-m", "30", "--resolve", f"{domain}:{port}:127.0.0.1",
+             "-H", "Cookie: wordpress_no_cache=1", f"{scheme}://{domain}/?mme-check={time.time_ns()}"],
+            capture_output=True, text=True)
+        code = int(res.stdout.strip() or 0)
+        if code:
+            return code
+    return 0
+
+def write_if_changed(path, content):
+    if os.path.exists(path):
+        with open(path) as f:
+            if f.read() == content:
+                return False
+    with open(path, "w") as f:
+        f.write(content)
+    return True
+
+def remove_isolate_files(user):
+    """Xóa pool và include do mme tạo cho user. Giữ lại user Linux để uid không bị cấp lại cho site khác."""
+    import glob
+    versions = set()
+    for pool in find_fpm_pools(user):
+        versions.add(pool.split("/")[3])
+        os.remove(pool)
+    for path in glob.glob(f"{NGINX_COMMON_DIR}/*.conf"):
+        name = os.path.basename(path)[:-5]
+        if name == user or re.fullmatch(rf"[a-z]+-{re.escape(user)}", name):
+            os.remove(path)
+    for php in versions:
+        try:
+            reload_fpm(php)
+        except IsolateError as e:
+            log_error(str(e))
+
+def isolation_is_intact(domain, info):
+    """Kiểm tra nhanh: WordOps có vừa ghi đè nginx/quyền của site không."""
+    with open(f"{NGINX_SITES_DIR}/{domain}") as f:
+        conf = f.read()
+    php, user = detect_site_php(conf)
+    if user != info["user"] or php != info.get("php"):
+        return False
+    if not os.path.exists(fpm_pool_path(php, user)):
+        return False
+    with open(fpm_pool_path(php, user)) as f:
+        if f.read() != render_fpm_pool(domain, info):
+            return False
+    new_conf, files = render_nginx_includes(conf, php, user)
+    if new_conf != conf:
+        return False
+    for path, body in files.items():
+        if not os.path.exists(path):
+            return False
+        with open(path) as f:
+            if f.read() != body:
+                return False
+    owner, group = site_owner(domain)
+    expected = (pwd.getpwnam(owner).pw_uid, grp.getgrnam(group).gr_gid)
+    for path in (f"/var/www/{domain}/htdocs", f"/var/www/{domain}/htdocs/wp-content", f"/var/www/{domain}/wp-config.php"):
+        if os.path.exists(path):
+            st = os.stat(path)
+            if (st.st_uid, st.st_gid) != expected:
+                return False
+    return os.stat(f"/var/www/{domain}").st_uid == 0
+
+def isolate_site(domain, **options):
+    """Chuyển site sang user riêng. Tự trả về như cũ nếu site đang chạy mà sau khi chuyển lại lỗi 5xx."""
+    conf_path = f"{NGINX_SITES_DIR}/{domain}"
+    site_dir = f"/var/www/{domain}"
+    if not os.path.isfile(conf_path) or not os.path.isdir(f"{site_dir}/htdocs"):
+        raise IsolateError(f"{domain} không phải site của WordOps trên máy này.")
+    with open(conf_path) as f:
+        old_conf = f.read()
+    php, current_user = detect_site_php(old_conf)
+    if not php:
+        raise IsolateError(f"{domain} không chạy PHP nên không cần cô lập.")
+
+    state = load_isolate_state()
+    old_info = state.get(domain)
+    info = dict(old_info or {})
+    info.pop("excluded", None)
+    if not info.get("user"):
+        info["user"] = current_user or isolate_username(domain)
+        if current_user:
+            # Site đã được cô lập bằng tay từ trước: nhận lại đúng trạng thái đang có
+            info["locked"] = os.stat(f"{site_dir}/htdocs").st_uid == 0
+    info.update({k: v for k, v in options.items() if v is not None})
+    info["php"] = php
+    user = info["user"]
+
+    for other, data in state.items():
+        if other != domain and data.get("user") == user:
+            raise IsolateError(f"User {user} đang thuộc về {other}.")
+
+    before = probe_site(domain)
+    try:
+        account = pwd.getpwnam(user)
+        if account.pw_uid == 0 or user == "www-data":
+            raise IsolateError(f"Không thể dùng user hệ thống {user}.")
+    except KeyError:
+        res = subprocess.run(["useradd", "--system", "--user-group", "--no-create-home", "--home-dir", site_dir,
+                              "--shell", "/usr/sbin/nologin", user], capture_output=True, text=True)
+        if res.returncode != 0:
+            raise IsolateError(f"Không tạo được user {user}: {res.stderr.strip()}")
+
+    try:
+        # 1. Pool mới chạy trước, site vẫn đang dùng pool cũ
+        stale = [p for p in find_fpm_pools(user) if p != fpm_pool_path(php, user)]
+        for pool in stale:
+            os.remove(pool)
+        for version in {p.split("/")[3] for p in stale}:
+            reload_fpm(version)
+        if write_if_changed(fpm_pool_path(php, user), render_fpm_pool(domain, info)) or stale:
+            reload_fpm(php)
+        for _ in range(50):
+            if os.path.exists(f"/var/run/php/{user}-fpm.sock"):
+                break
+            time.sleep(0.1)
+        else:
+            raise IsolateError(f"Pool PHP-FPM của {user} không khởi động.")
+
+        # 2. Cả pool cũ lẫn mới cùng đọc được wp-config.php trong lúc chuyển, tránh lỗi 500 giữa chừng
+        if not current_user:
+            share_wp_config(domain, user)
+
+        # 3. Trỏ Nginx sang pool mới rồi mới đổi chủ file
+        new_conf, files = render_nginx_includes(old_conf, php, user)
+        changed = [write_if_changed(path, body) for path, body in files.items()]
+        if write_if_changed(conf_path, new_conf) or any(changed):
+            reload_nginx()
+        state[domain] = info
+        save_isolate_state(state)
+        fix_site_permissions(domain)
+
+        after = probe_site(domain)
+        if after == 0 and before != 0 or after >= 500 and before < 500:
+            raise IsolateError(f"Site trả mã {after} sau khi chuyển (trước đó {before}).")
+    except (IsolateError, OSError) as e:
+        if current_user:
+            # Đã cô lập sẵn: giữ nguyên lớp bảo vệ, chỉ trả lại cấu hình cũ
+            with open(conf_path, "w") as f:
+                f.write(old_conf)
+            state[domain] = old_info or info
+            save_isolate_state(state)
+            reload_nginx()
+            raise IsolateError(str(e))
+        release_site(domain, user, old_conf)
+        state[domain] = {"excluded": True, "reason": str(e)}
+        save_isolate_state(state)
+        raise IsolateError(f"{e} Đã trả {domain} về www-data như cũ.")
+    return info
+
+def share_wp_config(domain, user):
+    """Cho www-data và user riêng cùng đọc wp-config.php trong lúc chuyển pool."""
+    for path in (f"/var/www/{domain}/wp-config.php", f"/var/www/{domain}/htdocs/wp-config.php"):
+        if os.path.isfile(path) and not os.path.islink(path):
+            subprocess.run(["chown", f"www-data:{user}", path])
+            subprocess.run(["chmod", "640", path])
+
+def release_site(domain, user, conf_text):
+    """Trả site về www-data với cấu hình Nginx cho trước."""
+    with open(f"{NGINX_SITES_DIR}/{domain}", "w") as f:
+        f.write(conf_text)
+    state = load_isolate_state()
+    state.pop(domain, None)
+    save_isolate_state(state)
+    share_wp_config(domain, user)
+    try:
+        reload_nginx()
+    finally:
+        fix_site_permissions(domain)
+    remove_isolate_files(user)
+
+def forget_isolation(domain):
+    """Dọn cấu hình cô lập của site đã bị xóa khỏi WordOps. Trả về tùy chọn cũ để dùng lại."""
+    state = load_isolate_state()
+    info = state.pop(domain, None)
+    save_isolate_state(state)
+    if info and info.get("user"):
+        remove_isolate_files(info["user"])
+    return info
+
+def set_isolated_lock(domain, locked):
+    """Ghi nhớ trạng thái khóa của site đã cô lập. Trả về False nếu site chưa cô lập."""
+    state = load_isolate_state()
+    if not state.get(domain, {}).get("user"):
+        return False
+    state[domain]["locked"] = locked
+    save_isolate_state(state)
+    return True
+
+def isolate_like(source_info, domain):
+    """Cô lập site mới (clone/rename) giống site nguồn. Lỗi thì báo, không làm hỏng lệnh chính."""
+    if not source_info or not source_info.get("user") or not os.path.isfile(f"{NGINX_SITES_DIR}/{domain}"):
+        return
+    try:
+        info = isolate_site(domain, **{k: source_info.get(k) for k in ("locked", "children", "allow_exec", "writable")})
+        log_info(f"Đã cô lập {domain} bằng user riêng: {info['user']}")
+    except IsolateError as e:
+        log_error(f"Chưa cô lập được {domain}: {e}")
+
+def isolate_lock():
+    """Tránh hẹn giờ tự động và lệnh gõ tay cùng sửa cấu hình một lúc."""
+    import fcntl
+    handle = open(ISOLATE_LOCK_FILE, "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return None
+    return handle
+
+def cmd_site_isolate(args):
+    if os.geteuid() != 0:
+        log_error("Vui lòng chạy bằng quyền root.")
+        sys.exit(1)
+    lock = isolate_lock()
+    if not lock:
+        if not args.auto:
+            log_error("Một tiến trình cô lập khác đang chạy, vui lòng thử lại sau.")
+            sys.exit(1)
+        return
+
+    options = {
+        "locked": True if args.lock else None,
+        "allow_exec": True if args.allow_exec else None,
+        "children": args.children,
+    }
+    if args.writable:
+        options["writable"] = validate_paths(args.writable)
+
+    if args.domain != "all":
+        try:
+            info = isolate_site(args.domain, **options)
+        except IsolateError as e:
+            log_error(str(e))
+            sys.exit(1)
+        log_info(f"✅ {args.domain} chạy bằng user riêng '{info['user']}' (PHP {info['php']}).")
+        return
+
+    state = load_isolate_state()
+    failed = 0
+    for domain in [d for d in state if not os.path.isdir(f"/var/www/{d}")]:
+        forget_isolation(domain)
+        log_info(f"{domain}: site không còn trên máy, đã dọn cấu hình cô lập.")
+    sites, unknown = list_php_sites()
+    for domain in sites:
+        info = state.get(domain, {})
+        if info.get("excluded"):
+            print(f"  - {domain}: bỏ qua ({info.get('reason', 'đã tắt cô lập')})")
+            continue
+        try:
+            if info.get("user"):
+                if not any(v is not None for v in options.values()) and isolation_is_intact(domain, info):
+                    continue
+            elif args.auto and time.time() - os.path.getmtime(f"{NGINX_SITES_DIR}/{domain}") < 600:
+                continue  # 'wo site create' có thể còn đang chạy, để lượt sau
+            result = isolate_site(domain, **options)
+            log_info(f"✅ {domain} -> user '{result['user']}'")
+        except (IsolateError, OSError) as e:
+            failed += 1
+            log_error(f"{domain}: {e}")
+    if unknown and not args.auto:
+        log_error(f"Không nhận ra phiên bản PHP, chưa cô lập: {', '.join(unknown)}")
+    if failed:
+        sys.exit(1)
+    if not args.auto:
+        log_info("Xong. Xem lại từng site bằng: mme status")
+        if not isolate_timer_active():
+            print("👉 Bật tự động cho cả site tạo sau này: \033[96mmme site isolate-auto on\033[0m")
+
+def cmd_site_unisolate(args):
+    domain = args.domain
+    lock = isolate_lock()
+    if not lock:
+        log_error("Một tiến trình cô lập khác đang chạy, vui lòng thử lại sau.")
+        sys.exit(1)
+    info = isolated_site(domain)
+    if not info:
+        log_error(f"{domain} chưa được cô lập bằng mme.")
+        sys.exit(1)
+    with open(f"{NGINX_SITES_DIR}/{domain}") as f:
+        conf = f.read()
+    tag = "php" + info["php"].replace(".", "")
+    user = re.escape(info["user"])
+    conf = re.sub(rf"(include\s+common/(?:[a-z]+-)?){user}\.conf;", rf"\g<1>{tag}.conf;", conf)
+    conf = re.sub(rf"fastcgi_pass\s+unix:/var/run/php/{user}-fpm\.sock;", f"fastcgi_pass {tag};", conf)
+    release_site(domain, info["user"], conf)
+    state = load_isolate_state()
+    state[domain] = {"excluded": True, "reason": "đã tắt bằng mme site unisolate"}
+    save_isolate_state(state)
+    log_info(f"{domain} đã trở lại chạy bằng www-data. Site khác trên máy bị hack có thể xóa được site này.")
+
+def isolate_timer_active():
+    return subprocess.run(["systemctl", "is-active", "--quiet", "mme-isolate.timer"]).returncode == 0
+
+def cmd_site_isolate_auto(args):
+    if args.mode == "off":
+        subprocess.run(["systemctl", "disable", "--now", "mme-isolate.timer"])
+        log_info("Đã tắt tự động cô lập. Các site đã cô lập vẫn giữ nguyên.")
+        return
+    with open("/etc/systemd/system/mme-isolate.service", "w") as f:
+        f.write("[Unit]\nDescription=MMe: mỗi site một user Linux riêng\n\n"
+                "[Service]\nType=oneshot\nExecStart=/usr/bin/python3 /usr/local/bin/mme site isolate all --auto\n")
+    with open("/etc/systemd/system/mme-isolate.timer", "w") as f:
+        f.write("[Unit]\nDescription=MMe: tự cô lập site mới và sửa quyền bị WordOps ghi đè\n\n"
+                "[Timer]\nOnActiveSec=1min\nOnBootSec=3min\nOnUnitInactiveSec=5min\n\n[Install]\nWantedBy=timers.target\n")
+    subprocess.run(["systemctl", "daemon-reload"])
+    if subprocess.run(["systemctl", "enable", "--now", "mme-isolate.timer"]).returncode != 0:
+        log_error("Không bật được mme-isolate.timer")
+        sys.exit(1)
+    log_info("✅ Đã bật: mỗi 5 phút tự cô lập site mới và sửa lại nếu WordOps ghi đè.")
+    log_info("Xem nhật ký: journalctl -u mme-isolate")
+
 # ==================== COMMAND HANDLERS ====================
 
 def setup_nginx_webhook(domain):
@@ -199,6 +721,16 @@ def setup_nginx_webhook(domain):
 
 def cmd_role(args):
     cwd = os.getcwd()
+    domain = domain_of_path(cwd)
+    if domain and isolated_site(domain):
+        log_info(f"{domain} đang chạy bằng user riêng, đặt lại quyền cho toàn bộ site...")
+        fix_site_permissions(domain)
+        log_info("Hoàn tất cấp quyền!")
+        return
+    if not domain and any(i.get("user") for i in load_isolate_state().values()) and "/var/www/".startswith(cwd.rstrip("/") + "/"):
+        log_error("Có site đang chạy bằng user riêng. Hãy vào đúng thư mục một site, ví dụ: cd /var/www/domain.com")
+        return
+
     log_info(f"Đang cấp lại quyền cho toàn bộ file và thư mục tại: {cwd}")
     
     log_info("Đang đổi chủ sở hữu (chown -R www-data:www-data)...")
@@ -590,7 +1122,7 @@ def cleanup_deploy_symlink_and_releases(domain, conf=None):
                 shutil.copytree(real_path, tmp_dir, symlinks=False)
                 os.remove(symlink_target)
                 os.rename(tmp_dir, symlink_target)
-                subprocess.run(["chown", "-R", "www-data:www-data", symlink_target], check=False)
+                fix_owner(domain, symlink_target)
                 log_info(f"✅ Đã giữ lại source code hiện tại thành thư mục thực: {symlink_target}")
 
         # 2. Dọn dẹp thư mục releases tương ứng
@@ -1049,15 +1581,8 @@ def cmd_deploy_rollback(args):
     log_info(f"Đang Rollback {domain} về bản: \033[1;92m{chosen_name}\033[0m...")
     subprocess.run(f"ln -sfn {chosen_path} {symlink_target}", shell=True)
     
-    owner = "www-data"
-    try:
-        import pwd
-        stat_info = os.stat(f"/var/www/{domain}")
-        owner = pwd.getpwuid(stat_info.st_uid)[0]
-    except:
-        owner = "www-data"
-        
-    subprocess.run(f"chown -h {owner}:www-data {symlink_target}", shell=True)
+    owner, group = site_owner(domain)
+    subprocess.run(["chown", "-h", f"{owner}:{group}", symlink_target])
     subprocess.run("wo clean --all", shell=True)
     subprocess.run("systemctl reload 'php*-fpm.service' 2>/dev/null || true", shell=True)
     
@@ -1233,12 +1758,14 @@ def cmd_site_clone(args):
     subprocess.run(['bash', '-lc', f"wp search-replace '{source_domain}' '{dest_domain}' --all-tables --path={dest_path} --allow-root"])
 
     log_info("Đang phân quyền thư mục và dọn dẹp cache...")
-    subprocess.run(f"chown -R www-data:www-data {dest_path}", shell=True)
+    if isolated_site(dest_domain):
+        fix_site_permissions(dest_domain)
+    else:
+        subprocess.run(["chown", "-R", "www-data:www-data", dest_path])
+        isolate_like(isolated_site(source_domain), dest_domain)
     subprocess.run(['bash', '-lc', "wo clean --all"])
 
     log_info(f"Thành công! Site {source} đã được nhân bản hoàn chỉnh sang {dest}.")
-
-import re
 
 def cmd_site_rename(args):
     old_domain = args.old
@@ -1317,6 +1844,13 @@ def cmd_site_rename(args):
     if os.path.exists(f"/var/www/{old_domain}/mme-releases"):
         subprocess.run(["mv", f"/var/www/{old_domain}/mme-releases", f"/var/www/{new_domain}/mme-releases"])
 
+    old_isolation = isolated_site(old_domain)
+    if isolated_site(new_domain):
+        fix_site_permissions(new_domain)
+    elif old_isolation:
+        # File chuyển sang vẫn mang uid của user cũ
+        fix_owner(new_domain, f"/var/www/{new_domain}/htdocs")
+
     # 6. Search Replace DB
     log_info("Đang cập nhật tên miền mới trong Database...")
     subprocess.run(f"wp search-replace '//{old_domain}' '//{new_domain}' --all-tables --path=/var/www/{new_domain}/htdocs --allow-root", shell=True)
@@ -1325,6 +1859,8 @@ def cmd_site_rename(args):
     # 7. Xóa site cũ khỏi WordOps (File và DB đã rỗng nên an toàn)
     log_info("Đang dọn dẹp site cũ...")
     subprocess.run(["bash", "-lc", f"wo site delete {old_domain} --no-prompt"])
+    forget_isolation(old_domain)
+    isolate_like(old_isolation, new_domain)
 
     # Cập nhật config deploy mme nếu có
     config = load_config()
@@ -1399,11 +1935,9 @@ location ~* /wp-content/(?:uploads|cache)/.*\\.php$ {
 
     # 3. Chạy role cho domain
     log_info("Đang chuẩn hóa quyền thư mục (mme role)...")
-    log_info("Đổi chủ sở hữu sang www-data:www-data...")
-    subprocess.run(["chown", "-R", "www-data:www-data", site_dir])
-    log_info("Phân quyền 755 cho thư mục và 644 cho file...")
-    subprocess.run(["find", site_dir, "-type", "d", "-exec", "chmod", "755", "{}", "+"])
-    subprocess.run(["find", site_dir, "-type", "f", "-exec", "chmod", "644", "{}", "+"])
+    if set_isolated_lock(domain, True):
+        log_info("Code đã thuộc về root: PHP chỉ còn ghi được uploads, cache...")
+    fix_site_permissions(domain)
 
     log_info(f"✅ Đã BẬT khóa bảo mật thành công cho {domain}!")
 
@@ -1431,7 +1965,8 @@ def cmd_site_lockoff(args):
         subprocess.run(["bash", "-lc", "wo stack reload --nginx"], check=False)
 
     log_info("Đang chuẩn hóa quyền thư mục (mme role)...")
-    subprocess.run(["chown", "-R", "www-data:www-data", site_dir])
+    set_isolated_lock(domain, False)
+    fix_site_permissions(domain)
 
     log_info(f"✅ Đã TẮT khóa bảo mật thành công cho {domain}! Có thể cài đặt/sửa file bình thường.")
 
@@ -1454,7 +1989,10 @@ CUSTOM_HELP = """
  \033[96mmme site start <domain>\033[0m      (Tắt chế độ bảo trì)
  \033[96mmme site lockon <domain>\033[0m     (Bật khóa bảo mật site)
  \033[96mmme site lockoff <domain>\033[0m    (Tắt khóa bảo mật site)
- \033[96mmme role\033[0m                     (Fix quyền 644/755/www-data)
+ \033[96mmme site isolate <domain|all>\033[0m  (Mỗi site một user Linux riêng, tránh lây mã độc)
+ \033[96mmme site unisolate <domain>\033[0m (Trả site về www-data)
+ \033[96mmme site isolate-auto on|off\033[0m (Tự cô lập cả site tạo sau này)
+ \033[96mmme role\033[0m                     (Fix quyền 644/755 đúng user của site)
  \033[96mmme copy <nguồn> <đích>\033[0m      (Sao chép thư mục sang VPS khác)
  \033[96mmme site clone <old> <new>\033[0m   (Nhân bản website)
  \033[96mmme site rename <old> <new>\033[0m  (Đổi tên miền website)
@@ -1900,6 +2438,9 @@ def perform_db_sync(wp_root, wp_config, target_wp_root, old_domain, new_domain, 
                f"find /var/www/{new_domain} -type d -exec chmod 755 {{}} \\; && " \
                f"find /var/www/{new_domain} -type f -exec chmod 644 {{}} \\; && " \
                f"(chmod 640 /var/www/{new_domain}/wp-config.php 2>/dev/null || chmod 640 {target_wp_root}/wp-config.php 2>/dev/null || true)"
+    # VPS đích đã cô lập site này thì để mme ở đó đặt quyền, không trả về www-data
+    fix_perm = f"if [ -f {ISOLATE_STATE_FILE} ] && grep -q '\"{new_domain}\"' {ISOLATE_STATE_FILE}; " \
+               f"then cd /var/www/{new_domain} && mme role; else {fix_perm}; fi"
     subprocess.run(ssh_cmd_base + [fix_perm])
     
     # 10. Danh sách Admin & Đổi mật khẩu tương tác (skip plugins để tránh bị plugin lỗi can thiệp)
@@ -2228,7 +2769,7 @@ def cmd_core(args):
         for p in ["wpmme", "mmeform"]:
             p_dir = f"{htdocs_dir}/wp-content/plugins/{p}"
             if os.path.exists(p_dir):
-                subprocess.run(["chown", "-R", "www-data:www-data", p_dir])
+                fix_owner(domain, p_dir)
                 subprocess.run(["find", p_dir, "-type", "d", "-exec", "chmod", "755", "{}", "+"])
                 subprocess.run(["find", p_dir, "-type", "f", "-exec", "chmod", "644", "{}", "+"])
                 
@@ -2321,6 +2862,24 @@ def cmd_status(args):
         print("  - Gõ \033[96mmme deploy list\033[0m để xem chi tiết từng website.")
     else:
         print("  - Chưa có domain nào được cấu hình deploy. Gõ \033[96mmme deploy add <domain>\033[0m để thêm mới.")
+
+    # 6. Mỗi site một user
+    print("\n\033[1;33m[6] Cô lập site (mỗi site một user Linux):\033[0m")
+    sites, unknown = list_php_sites()
+    shared = []
+    for d in sites:
+        info = isolated_site(d)
+        if info:
+            print(f"  - {d}: \033[92m✅ {info['user']}\033[0m{' (code đã khóa)' if info.get('locked') else ''}")
+        else:
+            shared.append(d)
+            print(f"  - {d}: \033[91m❌ www-data (dùng chung)\033[0m")
+    for d in unknown:
+        print(f"  - {d}: \033[93m⚠️ không nhận ra phiên bản PHP\033[0m")
+    if shared:
+        print("  \033[91m⚠️ Một site dùng chung bị hack thì các site dùng chung khác cũng bị ghi/xóa được.\033[0m")
+        print("  👉 Khắc phục: \033[96mmme site isolate all\033[0m")
+    print(f"  - Tự động cô lập site mới: {'✅ đang bật' if isolate_timer_active() else 'đang tắt (mme site isolate-auto on)'}")
 
     print("\n" + "\033[96m="*55 + "\033[0m")
     print(" \033[90mGõ `mme update` để nâng cấp tool lên phiên bản mới nhất từ GitHub.\033[0m")
@@ -2502,7 +3061,7 @@ def main():
     status_parser.set_defaults(func=cmd_status)
     
     # --- role ---
-    role_parser = subparsers.add_parser("role", help="Tự động cấp quyền 644/755/www-data cho thư mục hiện tại")
+    role_parser = subparsers.add_parser("role", help="Tự động cấp quyền 644/755 đúng user của site cho thư mục hiện tại")
     role_parser.set_defaults(func=cmd_role)
     
     # --- port ---
@@ -2592,6 +3151,24 @@ def main():
     site_lockoff.add_argument("domain", help="Tên miền")
     site_lockoff.set_defaults(func=cmd_site_lockoff)
     
+    # site isolate / unisolate / isolate-auto
+    site_isolate = site_sub.add_parser("isolate", help="Cho mỗi site chạy bằng user Linux riêng")
+    site_isolate.add_argument("domain", help="Tên miền, hoặc 'all' cho mọi site")
+    site_isolate.add_argument("--lock", action="store_true", help="Code thuộc root, PHP chỉ ghi được uploads/cache (không cập nhật plugin từ wp-admin được nữa)")
+    site_isolate.add_argument("--writable", help="Khi --lock: thư mục PHP được ghi thêm, tính từ htdocs, cách nhau bằng dấu phẩy")
+    site_isolate.add_argument("--allow-exec", action="store_true", help="Cho PHP gọi lệnh hệ thống (exec, proc_open...)")
+    site_isolate.add_argument("--children", type=int, help="Số tiến trình PHP tối đa của site (mặc định 20)")
+    site_isolate.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
+    site_isolate.set_defaults(func=cmd_site_isolate)
+
+    site_unisolate = site_sub.add_parser("unisolate", help="Trả site về chạy chung bằng www-data")
+    site_unisolate.add_argument("domain", help="Tên miền")
+    site_unisolate.set_defaults(func=cmd_site_unisolate)
+
+    site_isolate_auto = site_sub.add_parser("isolate-auto", help="Tự động cô lập site mới mỗi 5 phút")
+    site_isolate_auto.add_argument("mode", choices=["on", "off"])
+    site_isolate_auto.set_defaults(func=cmd_site_isolate_auto)
+
     # site clone
     site_clone = site_sub.add_parser("clone", help="Nhân bản dữ liệu website (Source + DB)")
     site_clone.add_argument("old_domain", help="Đường dẫn/Tên miền gốc")

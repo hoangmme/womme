@@ -69,7 +69,7 @@ _mme_completion() {
 
     local commands="deploy site role copy db update port core status"
     local deploy_commands="add pull edit list rollback logs delete"
-    local site_commands="pause start lockon lockoff clone rename wpmme thememme mmeform migrate migrate-db db-import db-sync webp"
+    local site_commands="pause start lockon lockoff isolate unisolate isolate-auto clone rename wpmme thememme mmeform migrate migrate-db db-import db-sync webp"
     
     # Lấy danh sách tên miền từ /var/www (bỏ qua các thư mục hệ thống của WordOps)
     local domains=$(ls /var/www 2>/dev/null | grep -vE '^(html|22222|default)$')
@@ -109,7 +109,7 @@ _mme_completion() {
                 ;;
             site)
                 case "$subcmd" in
-                    pause|start|lockon|lockoff|clone|rename|wpmme|thememme|mmeform|migrate|migrate-db|db-import|db-sync|webp)
+                    pause|start|lockon|lockoff|isolate|unisolate|clone|rename|wpmme|thememme|mmeform|migrate|migrate-db|db-import|db-sync|webp)
                         COMPREPLY=( $(compgen -W "$domains all" -- "$cur") )
                         ;;
                 esac
@@ -151,7 +151,9 @@ echo -e " \e[96mmme site pause <domain>\e[0m      (Bật chế độ bảo trì)
 echo -e " \e[96mmme site start <domain>\e[0m      (Tắt chế độ bảo trì)"
 echo -e " \e[96mmme site lockon <domain>\e[0m     (Bật khóa bảo mật site)"
 echo -e " \e[96mmme site lockoff <domain>\e[0m    (Tắt khóa bảo mật site)"
-echo -e " \e[96mmme role\e[0m                     (Fix quyền 644/755/www-data)"
+echo -e " \e[96mmme site isolate <domain|all>\e[0m (Mỗi site một user Linux riêng, tránh lây mã độc)"
+echo -e " \e[96mmme site isolate-auto on\e[0m (Tự cô lập cả site tạo sau này)"
+echo -e " \e[96mmme role\e[0m                     (Fix quyền 644/755 đúng user của site)"
 echo -e " \e[96mmme copy <nguồn> <đích>\e[0m      (Sao chép thư mục sang VPS khác)"
 echo -e " \e[96mmme site clone <old> <new>\e[0m   (Nhân bản website)"
 echo -e " \e[96mmme site rename <old> <new>\e[0m  (Đổi tên miền website)"

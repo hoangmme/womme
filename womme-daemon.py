@@ -17,6 +17,7 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     allow_reuse_address = True
 
 DEPLOY_CONFIG_FILE = "/etc/wo/mme-deploy.json"
+ISOLATE_STATE_FILE = "/etc/wo/mme-isolate.json"
 LOG_DIR = "/var/log/womme"
 os.makedirs(LOG_DIR, exist_ok=True)
 
@@ -44,14 +45,22 @@ def load_config():
         return json.load(f)
 
 def get_site_owner(domain):
+    """(chủ code, nhóm, user chạy PHP). Site đã 'mme site isolate' có user riêng."""
+    info = {}
+    if os.path.exists(ISOLATE_STATE_FILE):
+        with open(ISOLATE_STATE_FILE) as f:
+            info = json.load(f).get(domain, {})
+    user = info.get("user")
+    if user:
+        return ("root" if info.get("locked") else user), user, user
     try:
-        # Lấy user của thư mục /var/www/domain
-        stat_info = os.stat(f"/var/www/{domain}")
-        uid = stat_info.st_uid
-        user = pwd.getpwuid(uid)[0]
-        return user
-    except:
-        return "www-data"
+        owner = pwd.getpwuid(os.stat(f"/var/www/{domain}").st_uid)[0]
+    except (OSError, KeyError):
+        owner = "www-data"
+    # /var/www/<domain> thuộc root là để bảo vệ conf/, không phải chủ của code
+    if owner == "root":
+        owner = "www-data"
+    return owner, "www-data", owner
 
 def process_deploy(domain, config, trigger_type="Thủ công (mme deploy pull)"):
     log_message(domain, f"=== BẮT ĐẦU DEPLOY [{trigger_type}] ===")
@@ -135,7 +144,7 @@ def process_deploy(domain, config, trigger_type="Thủ công (mme deploy pull)")
             log_message(domain, f"Build output: {out}")
 
         # 3. Setup Shared Storage
-        owner = get_site_owner(domain)
+        owner, group, php_user = get_site_owner(domain)
         if shared_files or shared_dirs:
             log_message(domain, "Đang thiết lập Shared Storage...")
             os.makedirs(shared_base, exist_ok=True)
@@ -173,10 +182,10 @@ def process_deploy(domain, config, trigger_type="Thủ công (mme deploy pull)")
                 log_message(domain, f"Đã symlink: {item} -> mme-shared")
                 
         # 4. Phân quyền
-        log_message(domain, f"Đang phân quyền cho user {owner}:www-data...")
-        run_cmd(f"chown -R {owner}:www-data {new_release_dir}")
+        log_message(domain, f"Đang phân quyền cho user {owner}:{group}...")
+        run_cmd(f"chown -R {owner}:{group} {new_release_dir}")
         if shared_files or shared_dirs:
-            run_cmd(f"chown -R {owner}:www-data {shared_base}")
+            run_cmd(f"chown -R {php_user}:{group} {shared_base}")
             for d in shared_dirs:
                 run_cmd(f"chmod -R 775 {os.path.join(shared_base, d)}")
             for f in shared_files:
@@ -220,7 +229,7 @@ def process_deploy(domain, config, trigger_type="Thủ công (mme deploy pull)")
             
         tmp_symlink = f"{symlink_target}_tmp"
         run_cmd(f"ln -sfn {new_release_dir} {tmp_symlink}")
-        run_cmd(f"chown -h {owner}:www-data {tmp_symlink}")
+        run_cmd(f"chown -h {owner}:{group} {tmp_symlink}")
         success, out = run_cmd(f"mv -Tf {tmp_symlink} {symlink_target}")
         if not success:
             log_message(domain, f"LỖI ATOMIC SWITCH: {out}")
@@ -242,7 +251,7 @@ def process_deploy(domain, config, trigger_type="Thủ công (mme deploy pull)")
                 log_message(domain, f"LỖI HEALTH CHECK (Mã: {http_code}). Đang Rollback...")
                 if current_release:
                     run_cmd(f"ln -sfn {current_release} {tmp_symlink}")
-                    run_cmd(f"chown -h {owner}:www-data {tmp_symlink}")
+                    run_cmd(f"chown -h {owner}:{group} {tmp_symlink}")
                     run_cmd(f"mv -Tf {tmp_symlink} {symlink_target}")
                     run_cmd("wo clean --all")
                     run_cmd("systemctl reload 'php*-fpm.service' 2>/dev/null || true")
@@ -431,8 +440,8 @@ def process_rollback(domain, config):
     
     run_cmd(f"ln -sfn {previous_release} {symlink_target}")
     
-    owner = get_site_owner(domain)
-    run_cmd(f"chown -h {owner}:www-data {symlink_target}")
+    owner, group, _ = get_site_owner(domain)
+    run_cmd(f"chown -h {owner}:{group} {symlink_target}")
     run_cmd("wo clean --all")
     run_cmd("systemctl reload 'php*-fpm.service' 2>/dev/null || true")
     

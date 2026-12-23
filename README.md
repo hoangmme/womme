@@ -11,6 +11,7 @@ Plugin mở rộng chuyên nghiệp dành cho [WordOps](https://wordops.net/), h
 - **Auto SSH Deploy Key**: Tự sinh Public Key dán thẳng vào Github.
 - **Build Command**: Tự động chạy lệnh (npm, composer) sau khi kéo code.
 - **Smart Permission**: Tự nhận diện đúng User sở hữu WordOps Site để chown.
+- **Cô lập site**: Mỗi site một user Linux và pool PHP riêng, một site bị hack không ghi/xóa được site khác.
 - **Manual Deploy**: Hỗ trợ chạy lệnh thủ công nếu không muốn xài Webhook.
 - **Nginx Proxy**: Tạo Webhook endpoint HTTPS xịn xò qua proxy nội bộ.
 
@@ -92,7 +93,7 @@ mme deploy delete domain.com
 ## 🛠 Tính năng bổ trợ
 
 ### 1. Fix quyền file/folder cấp tốc (`role`)
-Phân quyền tự động 644 cho file, 755 cho thư mục và đổi chủ sở hữu toàn bộ thành `www-data:www-data` cho thư mục hiện tại (bao gồm cả thư mục con). Rất tiện khi bạn lỡ tay up file qua root SFTP.
+Phân quyền tự động 644 cho file, 755 cho thư mục và đổi chủ sở hữu toàn bộ thành `www-data:www-data` cho thư mục hiện tại (bao gồm cả thư mục con). Site đã cô lập (mục 12) sẽ được trả về đúng user riêng của nó. Rất tiện khi bạn lỡ tay up file qua root SFTP.
 ```bash
 cd /var/www/domain.com/htdocs
 mme role
@@ -173,3 +174,24 @@ Cập nhật công cụ `mme` trên server của bạn lên phiên bản mới n
 ```bash
 mme update
 ```
+
+### 12. Cô lập site: mỗi site một user Linux (`isolate`)
+Mặc định WordOps chạy mọi site bằng `www-data`, nên lọt vào một site là ghi/xóa được tất cả site trên VPS. Lệnh này cho mỗi site một user và một pool PHP-FPM riêng:
+```bash
+mme site isolate domain.com      # một site
+mme site isolate all             # mọi site PHP trên VPS
+mme site isolate-auto on         # mỗi 5 phút: tự cô lập site mới, sửa lại nếu WordOps ghi đè
+mme status                       # xem site nào còn dùng chung www-data
+```
+- Site vẫn chạy trong lúc chuyển. Nếu trang chủ trả lỗi 5xx sau khi chuyển, lệnh tự trả site về như cũ.
+- `clone` và `rename` từ một site đã cô lập thì site mới cũng được cô lập.
+- PHP của site không gọi được lệnh hệ thống (`exec`, `proc_open`...). Site nào cần thì thêm `--allow-exec`.
+- `--children 40` đổi số tiến trình PHP tối đa của site (mặc định 20).
+- Trả về `www-data`: `mme site unisolate domain.com`
+
+**Khóa luôn code (`--lock`)**: chỉ cô lập thì mã độc vẫn sửa/xóa được code của chính site đó. Thêm `--lock` (hoặc chạy `mme site lockon` trên site đã cô lập) để code thuộc về root, PHP chỉ còn ghi được `uploads`, `cache`... Khi khóa, không cài/cập nhật plugin từ wp-admin được; chạy `mme site lockoff domain.com` để mở.
+```bash
+mme site isolate domain.com --lock --writable wp-content/thu-muc-khac
+```
+
+**Giới hạn**: ảnh trong `uploads` của chính site bị hack vẫn có thể bị xóa, nên luôn cần bản sao lưu ngoài VPS. Nút "Purge Entire Cache" của Nginx Helper không xóa được cache chung của máy; dùng `wo clean --all`.

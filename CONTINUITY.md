@@ -3,7 +3,9 @@
   - Automated deployment and migration tool built on top of WordOps (`wo`) and WP-CLI.
   - Safe database synchronization supporting custom table prefixes without breaking user capability metadata.
   - Pre-import target DB wiping (`wp db reset --yes`) ensures no lingering orphan tables when source and target prefixes differ.
+  - Site isolation: mỗi site một user Linux + pool PHP-FPM riêng (`mme site isolate`), trạng thái ở `/etc/wo/mme-isolate.json`. Mọi lệnh chown phải đi qua `site_owner()` / `fix_owner()` / `fix_site_permissions()`, không gán cứng `www-data`.
 - **Operational Constraints:**
+  - `/var/www/{domain}` và `conf/` luôn thuộc root vì Nginx nạp `conf/nginx/*.conf` bằng quyền root.
   - Standard WordOps paths: `/var/www/{domain}/htdocs` and `/var/www/{domain}/wp-config.php`.
   - Provide dedicated database-only sync command (`mme site migrate-db` / `db-import`) to avoid re-syncing heavy uploads/themes.
 - **Status:**
