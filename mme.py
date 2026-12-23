@@ -13,7 +13,7 @@ import shutil
 from datetime import datetime
 
 DEPLOY_CONFIG_FILE = "/etc/wo/mme-deploy.json"
-MME_VERSION = "1.3.2"
+MME_VERSION = "1.3.3"
 
 MAINTENANCE_HTML = """<!DOCTYPE html>
 <html lang="vi">
@@ -420,8 +420,16 @@ def reload_fpm(php):
         raise IsolateError(f"Không reload được php{php}-fpm")
 
 def nginx_workers():
-    """PID các worker đang nhận request (bỏ qua worker đang tắt dần)."""
-    res = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True)
+    """PID các worker đang nhận request (bỏ qua worker đang tắt dần).
+    Chỉ tính nginx của máy này: nginx trong container Docker cũng hiện trong ps nhưng không reload cùng."""
+    try:
+        with open("/run/nginx.pid") as f:
+            master = f.read().strip()
+    except OSError:
+        return set()
+    if not master:
+        return set()
+    res = subprocess.run(["ps", "--ppid", master, "-o", "pid=,args="], capture_output=True, text=True)
     return {line.split()[0] for line in res.stdout.splitlines()
             if "nginx: worker process" in line and "shutting down" not in line}
 
@@ -558,7 +566,7 @@ def isolate_site(domain, **options):
             reload_fpm(version)
         if write_if_changed(fpm_pool_path(php, user), render_fpm_pool(domain, info)) or stale:
             reload_fpm(php)
-        for _ in range(50):
+        for _ in range(300):  # reload phải chờ request đang dở, máy bận có thể mất hơn 5 giây
             if os.path.exists(f"/var/run/php/{user}-fpm.sock"):
                 break
             time.sleep(0.1)
@@ -577,8 +585,17 @@ def isolate_site(domain, **options):
         state[domain] = info
         save_isolate_state(state)
         fix_site_permissions(domain)
+        if not current_user:
+            # OPcache dùng chung giữa các pool: PHP 8.4 lỗi 500 khi pool khóa hàm (disable_functions)
+            # chạy lại mã do pool cũ biên dịch. Nạp lại PHP để biên dịch lại từ đầu.
+            reload_fpm(php)
 
-        after = probe_site(domain)
+        after = 0
+        for _ in range(5):
+            time.sleep(2)
+            after = probe_site(domain)
+            if 0 < after < 500 or before == 0 or before >= 500:
+                break
         if after == 0 and before != 0 or after >= 500 and before < 500:
             raise IsolateError(f"Site trả mã {after} sau khi chuyển (trước đó {before}).")
     except (IsolateError, OSError) as e:
