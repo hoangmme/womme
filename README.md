@@ -185,6 +185,7 @@ mme status                       # xem site nào còn dùng chung www-data
 ```
 - Site vẫn chạy trong lúc chuyển. Nếu trang chủ trả lỗi 5xx sau khi chuyển, lệnh tự trả site về như cũ.
 - `clone` và `rename` từ một site đã cô lập thì site mới cũng được cô lập.
+- Cron của site đang chạy bằng `www-data` (crontab root, crontab www-data, `/etc/cron.d`) được đổi sang user riêng, kể cả cron thêm sau nếu đã bật `isolate-auto`. Bản cũ lưu ở `/root/backups/mme-cron-*`. Cron dùng chung nhiều site, cron `chown` và script riêng chỉ được báo ra để bạn tự xem.
 - PHP của site không gọi được lệnh hệ thống (`exec`, `proc_open`...). Site nào cần thì thêm `--allow-exec`.
 - `--children 40` đổi số tiến trình PHP tối đa của site (mặc định 20).
 - Trả về `www-data`: `mme site unisolate domain.com`

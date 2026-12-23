@@ -12,7 +12,7 @@ import shutil
 from datetime import datetime
 
 DEPLOY_CONFIG_FILE = "/etc/wo/mme-deploy.json"
-MME_VERSION = "1.3.0"
+MME_VERSION = "1.3.1"
 
 MAINTENANCE_HTML = """<!DOCTYPE html>
 <html lang="vi">
@@ -577,8 +577,139 @@ def isolate_like(source_info, domain):
     try:
         info = isolate_site(domain, **{k: source_info.get(k) for k in ("locked", "children", "allow_exec", "writable")})
         log_info(f"Đã cô lập {domain} bằng user riêng: {info['user']}")
+        sync_isolated_cron(domain, info)
     except IsolateError as e:
         log_error(f"Chưa cô lập được {domain}: {e}")
+
+CRON_SPOOL_DIR = "/var/spool/cron/crontabs"
+CRON_SCHEDULE = r"\s*(?:@\w+|(?:\S+\s+){4}\S+)\s+"
+
+def cron_files():
+    """(đường dẫn, chủ crontab). Chủ là None với /etc/crontab và /etc/cron.d: user nằm ngay trong từng dòng."""
+    files = [("/etc/crontab", None)]
+    if os.path.isdir("/etc/cron.d"):
+        files += [(f"/etc/cron.d/{n}", None) for n in sorted(os.listdir("/etc/cron.d")) if not n.startswith(".")]
+    if os.path.isdir(CRON_SPOOL_DIR):
+        files += [(f"{CRON_SPOOL_DIR}/{n}", n) for n in sorted(os.listdir(CRON_SPOOL_DIR)) if not n.startswith("tmp.")]
+    return [(p, o) for p, o in files if os.path.isfile(p) and not os.path.islink(p)]
+
+def read_cron(path, owner):
+    # crontab -l bỏ phần đầu "DO NOT EDIT" do cron tự chèn; đọc thẳng file sẽ nhân đôi nó mỗi lần ghi
+    if owner:
+        res = subprocess.run(["crontab", "-u", owner, "-l"], capture_output=True, text=True, errors="surrogateescape")
+        if res.returncode != 0:
+            raise IsolateError(f"Không đọc được crontab của {owner}: {res.stderr.strip()}")
+        return res.stdout
+    with open(path, errors="surrogateescape") as f:
+        return f.read()
+
+def install_cron(path, owner, text, backup_dir):
+    """Sao lưu rồi ghi file cron. Crontab của user phải ghi qua lệnh crontab để cron nạp lại."""
+    if os.path.exists(path):
+        os.makedirs(backup_dir, mode=0o700, exist_ok=True)
+        backup = f"{backup_dir}/{path.strip('/').replace('/', '_')}"
+        if not os.path.exists(backup):
+            shutil.copy2(path, backup)
+    if owner:
+        if subprocess.run(["crontab", "-u", owner, "-"], input=text, text=True, errors="surrogateescape").returncode != 0:
+            raise IsolateError(f"Không ghi được crontab của {owner}.")
+        return
+    with open(path, "w", errors="surrogateescape") as f:
+        f.write(text)
+    os.chmod(path, 0o644)
+
+def hand_over_cron_outputs(line, old_user, new_user):
+    """Cron đổi hẳn user thì file lock/log cũ cũng phải đổi chủ, nếu không shell báo Permission denied và bỏ lệnh."""
+    old_uid = pwd.getpwnam(old_user).pw_uid
+    account = pwd.getpwnam(new_user)
+    for path in re.findall(r"(?:>>?\s*|flock\s+(?:-\S+\s+)*)(/(?:tmp|var/log)/[\w./-]+)", line):
+        if os.path.isfile(path) and not os.path.islink(path) and os.stat(path).st_uid == old_uid:
+            os.chown(path, account.pw_uid, account.pw_gid, follow_symlinks=False)
+
+def switch_cron_user(domain, old_user, new_user):
+    """Đổi old_user -> new_user trong các cron nhắc tới /var/www/<domain>. Trả về các dòng phải tự xem lại."""
+    word = re.compile(rf"(?<![\w/.-]){re.escape(old_user)}(?![\w/.-])")
+    site_ref = re.compile(r"/var/www/([^/\s'\";]+)")
+    backup_dir = f"/root/backups/mme-cron-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+    manual, moved, changed = [], [], 0
+
+    for path, owner in cron_files():
+        lines = read_cron(path, owner).splitlines()
+        output, env, dirty = [], [], False
+        for line in lines:
+            if re.match(r"\s*[A-Za-z_]\w*\s*=", line):
+                env.append(line)
+            uses_user = owner == old_user or word.search(line)
+            if line.lstrip().startswith("#") or not uses_user or domain not in site_ref.findall(line):
+                output.append(line)
+                continue
+            if set(site_ref.findall(line)) != {domain} or "chown" in line:
+                manual.append(f"{path}: {line.strip()}")
+                output.append(line)
+                continue
+            schedule = re.match(CRON_SCHEDULE, line)
+            if not schedule:
+                output.append(line)
+                continue
+            head, command = schedule[0], line[schedule.end():]
+            command = word.sub(new_user, command)
+            if owner == old_user:
+                # crontab riêng của old_user không đổi user được: chuyển sang /etc/cron.d
+                moved.append(f"{head}{new_user} {command}")
+                hand_over_cron_outputs(command, old_user, new_user)
+            else:
+                output.append(head + command)
+                if owner is None and command.split()[0] == new_user:
+                    hand_over_cron_outputs(command, old_user, new_user)
+            changed += 1
+            dirty = True
+        if dirty:
+            if owner == old_user:
+                target = f"/etc/cron.d/mme-{new_user}"
+                if os.path.exists(target):
+                    with open(target, errors="surrogateescape") as f:
+                        current = f.read().splitlines()
+                else:
+                    current = [f"# mme site isolate: chuyển từ crontab của {old_user} cho {domain}"] + env
+                # Ghi nơi mới trước: hỏng giữa chừng thì cron chạy thừa chứ không mất
+                install_cron(target, None, "\n".join(current + moved) + "\n", backup_dir)
+                moved = []
+            install_cron(path, owner, "\n".join(output) + "\n" if output else "", backup_dir)
+    if changed:
+        log_info(f"{domain}: đã đổi {changed} cron từ {old_user} sang {new_user} (bản cũ ở {backup_dir})")
+    return manual
+
+def cron_scripts_using(user):
+    """Script được cron gọi có nhắc tới user: không tự sửa vì không chắc nó phục vụ site nào."""
+    found = []
+    for path, _ in cron_files():
+        with open(path, errors="ignore") as f:
+            text = "\n".join(l for l in f.read().splitlines() if not l.lstrip().startswith("#"))
+        for script in re.findall(r"(?<![\w.-])(/(?:usr/local|root|opt|home)/[\w./-]+)", text):
+            if script in found or not os.path.isfile(script) or os.path.getsize(script) > 1_000_000:
+                continue
+            with open(script, errors="ignore") as f:
+                body = f.read()
+            if body.startswith("#!") and script not in ("/usr/local/bin/mme", "/usr/local/bin/wp", "/usr/local/bin/wo") \
+                    and re.search(rf"(?<![\w/.-]){re.escape(user)}(?![\w/.-])", body):
+                found.append(script)
+    return found
+
+def sync_isolated_cron(domain, info, quiet=False):
+    try:
+        manual = switch_cron_user(domain, "www-data", info["user"])
+    except (IsolateError, OSError) as e:
+        log_error(f"{domain}: chưa sửa được cron: {e}")
+        return
+    if manual and not quiet:
+        log_error(f"{domain}: các cron sau cần tự xem lại (site giờ chạy bằng {info['user']}):")
+        for line in manual:
+            print(f"    {line}")
+
+def warn_cron_scripts():
+    scripts = cron_scripts_using("www-data")
+    if scripts:
+        log_error(f"Script do cron gọi còn dùng www-data, cần tự xem lại: {', '.join(scripts)}")
 
 def isolate_lock():
     """Tránh hẹn giờ tự động và lệnh gõ tay cùng sửa cấu hình một lúc."""
@@ -616,6 +747,8 @@ def cmd_site_isolate(args):
             log_error(str(e))
             sys.exit(1)
         log_info(f"✅ {args.domain} chạy bằng user riêng '{info['user']}' (PHP {info['php']}).")
+        sync_isolated_cron(args.domain, info)
+        warn_cron_scripts()
         return
 
     state = load_isolate_state()
@@ -632,14 +765,18 @@ def cmd_site_isolate(args):
         try:
             if info.get("user"):
                 if not any(v is not None for v in options.values()) and isolation_is_intact(domain, info):
+                    sync_isolated_cron(domain, info, quiet=args.auto)
                     continue
             elif args.auto and time.time() - os.path.getmtime(f"{NGINX_SITES_DIR}/{domain}") < 600:
                 continue  # 'wo site create' có thể còn đang chạy, để lượt sau
             result = isolate_site(domain, **options)
             log_info(f"✅ {domain} -> user '{result['user']}'")
+            sync_isolated_cron(domain, result, quiet=args.auto)
         except (IsolateError, OSError) as e:
             failed += 1
             log_error(f"{domain}: {e}")
+    if not args.auto:
+        warn_cron_scripts()
     if unknown and not args.auto:
         log_error(f"Không nhận ra phiên bản PHP, chưa cô lập: {', '.join(unknown)}")
     if failed:
@@ -669,6 +806,11 @@ def cmd_site_unisolate(args):
     state = load_isolate_state()
     state[domain] = {"excluded": True, "reason": "đã tắt bằng mme site unisolate"}
     save_isolate_state(state)
+    try:
+        for line in switch_cron_user(domain, info["user"], "www-data"):
+            log_error(f"Cron cần tự xem lại: {line}")
+    except (IsolateError, OSError) as e:
+        log_error(f"Chưa đổi lại được cron: {e}")
     log_info(f"{domain} đã trở lại chạy bằng www-data. Site khác trên máy bị hack có thể xóa được site này.")
 
 def isolate_timer_active():
