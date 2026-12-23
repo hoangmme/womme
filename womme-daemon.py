@@ -19,6 +19,10 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
 DEPLOY_CONFIG_FILE = "/etc/wo/mme-deploy.json"
 ISOLATE_STATE_FILE = "/etc/wo/mme-isolate.json"
 LOG_DIR = "/var/log/womme"
+# Webhook đi qua nginx (https://domain/mme-webhook) nên daemon chỉ cần nghe trong máy.
+# Cần mở thẳng cổng ra ngoài: đặt MME_WEBHOOK_HOST=0.0.0.0 trong womme-daemon.service.
+WEBHOOK_HOST = os.environ.get("MME_WEBHOOK_HOST", "127.0.0.1")
+MAX_WEBHOOK_BYTES = 25 * 1024 * 1024  # GitHub giới hạn payload 25MB
 os.makedirs(LOG_DIR, exist_ok=True)
 
 def log_message(domain, message):
@@ -293,6 +297,21 @@ def process_deploy(domain, config, trigger_type="Thủ công (mme deploy pull)")
 # ---------------------------------------------------------
 # HTTP SERVER CHO WEBHOOK
 # ---------------------------------------------------------
+def check_signature(secret, headers, body):
+    """Trả về lý do từ chối, hoặc None nếu chữ ký đúng. Thiếu chữ ký cũng là từ chối."""
+    github_signature = headers.get('X-Hub-Signature-256')
+    if github_signature:
+        expected = "sha256=" + hmac.new(secret.encode(), msg=body, digestmod=hashlib.sha256).hexdigest()
+        if hmac.compare_digest(expected.encode(), github_signature.strip().encode('utf-8', 'replace')):
+            return None
+        return "sai chữ ký GitHub"
+    gitlab_token = headers.get('X-Gitlab-Token')
+    if gitlab_token:
+        if hmac.compare_digest(secret.encode(), gitlab_token.strip().encode('utf-8', 'replace')):
+            return None
+        return "sai token GitLab"
+    return "thiếu chữ ký"
+
 class WebhookHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -309,7 +328,14 @@ class WebhookHandler(BaseHTTPRequestHandler):
         if self.path.startswith("/hooks/"):
             domain = self.path.split("/hooks/")[-1].strip("/")
             
-        content_length = int(self.headers.get('Content-Length', 0))
+        try:
+            content_length = int(self.headers.get('Content-Length', 0))
+        except ValueError:
+            content_length = -1
+        if not 0 <= content_length <= MAX_WEBHOOK_BYTES:
+            self.send_response(413 if content_length > 0 else 400)
+            self.end_headers()
+            return
         post_data = self.rfile.read(content_length)
         
         try:
@@ -326,9 +352,15 @@ class WebhookHandler(BaseHTTPRequestHandler):
         except:
             payload = {}
 
-        repo_ssh_url = payload.get('repository', {}).get('ssh_url', '')
-        repo_html_url = payload.get('repository', {}).get('html_url', '')
-        repo_clone_url = payload.get('repository', {}).get('clone_url', '')
+        if not isinstance(payload, dict):
+            payload = {}
+        repository = payload.get('repository')
+        if not isinstance(repository, dict):
+            repository = {}
+        # GitLab dùng git_ssh_url / git_http_url / homepage
+        repo_urls = [repository.get(k) for k in
+                     ('ssh_url', 'html_url', 'clone_url', 'git_ssh_url', 'git_http_url', 'homepage')]
+        repo_urls = [u for u in repo_urls if isinstance(u, str) and u]
         
         def get_repo_key(url):
             if not url: return ""
@@ -340,7 +372,7 @@ class WebhookHandler(BaseHTTPRequestHandler):
                 url = url[:-4]
             return url.strip()
 
-        webhook_repo_keys = [get_repo_key(u) for u in [repo_ssh_url, repo_html_url, repo_clone_url] if u]
+        webhook_repo_keys = sorted({get_repo_key(u) for u in repo_urls})
         
         all_configs = load_config()
         matched_targets = []
@@ -361,6 +393,25 @@ class WebhookHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"Webhook received but no matching repository config found.")
             return
 
+        # Xác thực trước khi làm bất cứ gì. Target có secret thì bắt buộc chữ ký đúng.
+        verified_targets = []
+        for target_dom, target_conf in matched_targets:
+            secret = target_conf.get("secret")
+            if secret:
+                reason = check_signature(secret, self.headers, post_data)
+                if reason:
+                    log_message(target_dom, f"LỖI: Từ chối Webhook ({reason}). Kiểm tra ô Secret trên GitHub/GitLab: mme deploy secret {target_dom}")
+                    continue
+            else:
+                log_message(target_dom, f"⚠️ Webhook chưa có secret, ai cũng gọi deploy được. Tạo secret: mme deploy secret {target_dom}")
+            verified_targets.append((target_dom, target_conf))
+
+        if not verified_targets:
+            self.send_response(401)
+            self.end_headers()
+            self.wfile.write(b"Invalid or missing webhook signature.")
+            return
+
         # Báo OK ngay lập tức để Github không bị timeout
         self.send_response(200)
         self.end_headers()
@@ -374,22 +425,8 @@ class WebhookHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"Webhook received. Deploying in background...")
 
         import threading
-        for target_dom, target_conf in matched_targets:
-            # 1. Xác thực Signature nếu có
-            secret = target_conf.get("secret")
-            if secret:
-                github_signature = self.headers.get('X-Hub-Signature-256')
-                gitlab_token = self.headers.get('X-Gitlab-Token')
-                if github_signature:
-                    expected_mac = hmac.new(secret.encode(), msg=post_data, digestmod=hashlib.sha256).hexdigest()
-                    if not hmac.compare_digest("sha256=" + expected_mac, github_signature):
-                        log_message(target_dom, "LỖI: Invalid Github Signature")
-                        continue
-                elif gitlab_token and gitlab_token != secret:
-                    log_message(target_dom, "LỖI: Invalid Gitlab Token")
-                    continue
-
-            # 2. Branch check
+        for target_dom, target_conf in verified_targets:
+            # Branch check
             push_branch = ''
             try:
                 ref = payload.get('ref', '')
@@ -407,9 +444,9 @@ class WebhookHandler(BaseHTTPRequestHandler):
             t.start()
 
 def run_server(port=8989):
-    server_address = ('', port)
+    server_address = (WEBHOOK_HOST, port)
     httpd = ThreadedHTTPServer(server_address, WebhookHandler)
-    print(f"Bắt đầu WOMME Webhook Daemon tại port {port}...")
+    print(f"Bắt đầu WOMME Webhook Daemon tại {WEBHOOK_HOST}:{port}...")
     httpd.serve_forever()
 
 def process_rollback(domain, config):

@@ -8,11 +8,12 @@ import sys
 import pwd
 import grp
 import re
+import secrets
 import shutil
 from datetime import datetime
 
 DEPLOY_CONFIG_FILE = "/etc/wo/mme-deploy.json"
-MME_VERSION = "1.3.1"
+MME_VERSION = "1.3.2"
 
 MAINTENANCE_HTML = """<!DOCTYPE html>
 <html lang="vi">
@@ -151,8 +152,72 @@ def load_config():
 
 def save_config(config):
     os.makedirs(os.path.dirname(DEPLOY_CONFIG_FILE), exist_ok=True)
-    with open(DEPLOY_CONFIG_FILE, 'w') as f:
+    # Có secret webhook bên trong: chỉ root đọc được
+    fd = os.open(DEPLOY_CONFIG_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, 'w') as f:
         json.dump(config, f, indent=4)
+
+def repo_key(url):
+    """git@github.com:a/b.git và https://github.com/a/b là cùng một repo."""
+    url = (url or "").strip().lower().rstrip("/")
+    for prefix in ("https://github.com/", "https://gitlab.com/", "git@github.com:", "git@gitlab.com:"):
+        url = url.replace(prefix, "")
+    return url[:-4] if url.endswith(".git") else url
+
+def repo_entries(config, repo):
+    """Mọi cấu hình deploy dùng repo này, trên mọi domain (một webhook deploy cho tất cả)."""
+    key = repo_key(repo)
+    return [(dom, c) for dom, confs in config.items()
+            for c in ([confs] if isinstance(confs, dict) else confs) if key and repo_key(c.get("repo")) == key]
+
+def webhook_secret_for(config, repo):
+    """Secret cho cấu hình mới: dùng lại của repo nếu có. Repo cũ đang chạy webhook không secret
+    thì trả về None, để không làm hỏng webhook đó (chuyển bằng 'mme deploy secret')."""
+    entries = repo_entries(config, repo)
+    for _, c in entries:
+        if c.get("secret"):
+            return c["secret"]
+    return None if entries else secrets.token_hex(32)
+
+def print_webhook_guide(domain, secret):
+    print("2. Thêm Webhook URL sau vào phần:")
+    print("   [Tên Repo của bạn] > Settings > Webhooks > Add webhook")
+    print(f"   - Payload URL: https://{domain}/mme-webhook")
+    print("   - Content type: application/json")
+    if secret:
+        print(f"   - Secret: {secret}")
+        print("     (GitLab: dán vào ô Secret token). Webhook thiếu hoặc sai secret sẽ bị từ chối.")
+    else:
+        print(f"   - \033[93mWebhook của repo này chưa có secret. Nên chạy: mme deploy secret {domain}\033[0m")
+
+def cmd_deploy_secret(args):
+    config = load_config()
+    if args.domain not in config:
+        log_error(f"Domain {args.domain} chưa có cấu hình deploy.")
+        sys.exit(1)
+    changed = False
+    done = set()
+    for conf in list(config[args.domain]):
+        key = repo_key(conf.get("repo"))
+        if not key or key in done:
+            continue
+        done.add(key)
+        entries = repo_entries(config, conf["repo"])
+        secret = next((c["secret"] for _, c in entries if c.get("secret")), None)
+        if args.new or not secret:
+            secret = secrets.token_hex(32)
+        for _, c in entries:
+            if c.get("secret") != secret:
+                c["secret"] = secret
+                changed = True
+        print(f"\nRepo:   {conf['repo']}")
+        print(f"Domain: {', '.join(sorted({d for d, _ in entries}))}")
+        print(f"Secret: \033[1;96m{secret}\033[0m")
+    if changed:
+        save_config(config)
+        log_info("Đã lưu secret. Deploy tự động sẽ BỊ TỪ CHỐI cho tới khi bạn dán secret này vào webhook.")
+    print("\nDán vào GitHub: [Repo] > Settings > Webhooks > Edit > Secret (GitLab: ô Secret token).")
 
 def ensure_ssh_key(show_deploy_info=True):
     key_path = "/root/.ssh/id_ed25519"
@@ -904,6 +969,8 @@ def cmd_deploy_add(args):
     branch = args.branch
     path = args.path
     build = args.build
+    # Mặc định khi truyền --repo (không hỏi từng mục)
+    shared_files, shared_dirs, health_check, keep_releases = [], [], "", 5
 
     if not repo:
         print(f"\n--- Cấu hình Git Auto Deploy cho domain: {args.domain} ---")
@@ -1048,6 +1115,9 @@ def cmd_deploy_add(args):
         "health_check": health_check,
         "keep_releases": keep_releases
     }
+    secret = webhook_secret_for(config, repo)
+    if secret:
+        new_entry["secret"] = secret
     
     if args.domain in config:
         print(f"\nDomain \033[96m{args.domain}\033[0m đã có sẵn cấu hình deploy.")
@@ -1075,10 +1145,7 @@ def cmd_deploy_add(args):
     print("="*64)
     print("1. Copy toàn bộ Public Key (ở trên) và thêm vào phần:")
     print("   [Tên Repo của bạn] > Settings > Deploy Keys > Add deploy key")
-    print("2. Thêm Webhook URL sau vào phần:")
-    print("   [Tên Repo của bạn] > Settings > Webhooks > Add webhook")
-    print(f"   - Payload URL: https://{args.domain}/mme-webhook")
-    print("   - Content type: application/json")
+    print_webhook_guide(args.domain, new_entry.get("secret"))
     print("="*64 + "\n")
     
     log_info(f"Để chạy thử deploy lần đầu thủ công, hãy gõ lệnh: mme deploy pull {args.domain}")
@@ -1217,6 +1284,12 @@ def cmd_deploy_edit(args):
         "health_check": health_check,
         "keep_releases": keep_releases
     }
+    # Giữ secret khi sửa cấu hình; đổi sang repo khác thì lấy secret của repo đó
+    same_repo = repo_key(old_conf.get("repo")) == repo_key(repo)
+    others = {d: [c for c in cl if c is not conf_list[idx]] for d, cl in config.items() if isinstance(cl, list)}
+    secret = old_conf.get("secret") if same_repo else webhook_secret_for(others, repo)
+    if secret:
+        conf_list[idx]["secret"] = secret
     
     config[args.domain] = conf_list
     save_config(config)
@@ -1232,10 +1305,7 @@ def cmd_deploy_edit(args):
     print("="*64)
     print("1. Copy toàn bộ Public Key (ở trên) và thêm vào phần:")
     print("   [Tên Repo của bạn] > Settings > Deploy Keys > Add deploy key")
-    print("2. Thêm Webhook URL sau vào phần:")
-    print("   [Tên Repo của bạn] > Settings > Webhooks > Add webhook")
-    print(f"   - Payload URL: https://{args.domain}/mme-webhook")
-    print("   - Content type: application/json")
+    print_webhook_guide(args.domain, conf_list[idx].get("secret"))
     print("="*64 + "\\n")
 
 def cleanup_deploy_symlink_and_releases(domain, conf=None):
@@ -2126,6 +2196,7 @@ CUSTOM_HELP = """
  \033[96mmme deploy pull <domain>\033[0m     (Chạy Deploy thủ công)
  \033[96mmme deploy rollback <domain>\033[0m (Khôi phục bản cũ)
  \033[96mmme deploy logs <domain>\033[0m     (Xem nhật ký Deploy)
+ \033[96mmme deploy secret <domain>\033[0m   (Xem / tạo secret cho webhook)
  \033[96mmme deploy delete [domain]\033[0m   (Xóa cấu hình Auto Deploy)
  \033[96mmme site pause <domain>\033[0m      (Bật chế độ bảo trì)
  \033[96mmme site start <domain>\033[0m      (Tắt chế độ bảo trì)
@@ -3263,6 +3334,12 @@ def main():
     deploy_logs = deploy_sub.add_parser("logs", help="Xem nhật ký deploy")
     deploy_logs.add_argument("domain", help="Tên miền")
     deploy_logs.set_defaults(func=cmd_deploy_logs)
+    
+    # deploy secret
+    deploy_secret = deploy_sub.add_parser("secret", help="Xem / tạo secret cho webhook")
+    deploy_secret.add_argument("domain", help="Tên miền")
+    deploy_secret.add_argument("--new", action="store_true", help="Tạo secret mới thay cho secret đang dùng")
+    deploy_secret.set_defaults(func=cmd_deploy_secret)
     
     # deploy delete
     deploy_delete = deploy_sub.add_parser("delete", help="Xóa cấu hình deploy")

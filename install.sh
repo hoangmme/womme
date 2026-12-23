@@ -68,7 +68,7 @@ _mme_completion() {
     }
 
     local commands="deploy site role copy db update port core status"
-    local deploy_commands="add pull edit list rollback logs delete"
+    local deploy_commands="add pull edit list rollback logs secret delete"
     local site_commands="pause start lockon lockoff isolate unisolate isolate-auto clone rename wpmme thememme mmeform migrate migrate-db db-import db-sync webp"
     
     # Lấy danh sách tên miền từ /var/www (bỏ qua các thư mục hệ thống của WordOps)
@@ -102,7 +102,7 @@ _mme_completion() {
         case "$cmd" in
             deploy)
                 case "$subcmd" in
-                    add|setup|edit|pull|rollback|logs|delete)
+                    add|setup|edit|pull|rollback|logs|secret|delete)
                         COMPREPLY=( $(compgen -W "$domains all" -- "$cur") )
                         ;;
                 esac

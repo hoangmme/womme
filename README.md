@@ -38,6 +38,14 @@ mme site wpmme domain.com
 2. Vào Github > Settings > Webhooks > Add webhook, nhập:
 - **Payload URL**: `https://domain.com/mme-webhook`
 - **Content type**: `application/json`
+- **Secret**: chuỗi in ra khi chạy `mme deploy add`, hoặc xem lại bằng `mme deploy secret domain.com`
+
+Webhook thiếu hoặc sai secret bị từ chối (GitHub hiện mã 401). Cấu hình tạo trước bản 1.3.2 chưa có secret, webhook vẫn
+chạy như cũ nhưng ai cũng gọi được: chạy `mme deploy secret domain.com` rồi dán secret vào GitHub ngay sau đó.
+Nhiều site dùng chung một repo thì dùng chung một secret. Đổi secret: thêm `--new`.
+
+Từ bản 1.3.2 daemon chỉ nghe ở `127.0.0.1:8989`, webhook phải đi qua `https://domain.com/mme-webhook`. Webhook nào còn trỏ
+thẳng `http://IP:8989/...` thì sửa lại URL, hoặc đặt `Environment=MME_WEBHOOK_HOST=0.0.0.0` cho `womme-daemon.service`.
 
 *(Plugin sẽ nhận tín hiệu mã hóa từ Github và âm thầm kích hoạt tiến trình Deploy của Server mà không gây nặng web).*
 
