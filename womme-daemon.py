@@ -7,6 +7,7 @@ import hmac
 import hashlib
 import time
 import shutil
+import shlex
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
@@ -138,17 +139,23 @@ def process_deploy(domain, config, trigger_type="Thủ công (mme deploy pull)")
         
         run_cmd(f"rm -rf {new_release_dir}/.git")
 
-        # 2. Build
+        owner, group, php_user = get_site_owner(domain)
+
+        # 2. Build — chạy bằng USER CỦA SITE, không phải root.
+        # Lệnh build (npm/composer/make...) thực thi script nằm trong repo; chạy bằng root
+        # thì một repo bị chiếm là chiếm luôn root cả VPS. Tạm cho php_user sở hữu để build
+        # được, quyền cuối cùng sẽ được set lại ở bước chown bên dưới.
         if build_cmd:
-            log_message(domain, f"Đang chạy lệnh Build: {build_cmd}")
-            success, out = run_cmd(build_cmd, cwd=new_release_dir)
+            log_message(domain, f"Đang chạy lệnh Build (user: {php_user}): {build_cmd}")
+            run_cmd(f"chown -R {shlex.quote(php_user)}:{shlex.quote(group)} {shlex.quote(new_release_dir)}")
+            build_wrapped = f"runuser -u {shlex.quote(php_user)} -- /bin/bash -lc {shlex.quote(build_cmd)}"
+            success, out = run_cmd(build_wrapped, cwd=new_release_dir)
             if not success:
                 log_message(domain, f"LỖI Build: {out}")
                 return False
             log_message(domain, f"Build output: {out}")
 
         # 3. Setup Shared Storage
-        owner, group, php_user = get_site_owner(domain)
         if shared_files or shared_dirs:
             log_message(domain, "Đang thiết lập Shared Storage...")
             os.makedirs(shared_base, exist_ok=True)
@@ -393,17 +400,18 @@ class WebhookHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"Webhook received but no matching repository config found.")
             return
 
-        # Xác thực trước khi làm bất cứ gì. Target có secret thì bắt buộc chữ ký đúng.
+        # Xác thực trước khi làm bất cứ gì. BẮT BUỘC mỗi target phải có secret VÀ chữ ký
+        # đúng thì mới deploy — không secret = từ chối (endpoint /mme-webhook là public).
         verified_targets = []
         for target_dom, target_conf in matched_targets:
             secret = target_conf.get("secret")
-            if secret:
-                reason = check_signature(secret, self.headers, post_data)
-                if reason:
-                    log_message(target_dom, f"LỖI: Từ chối Webhook ({reason}). Kiểm tra ô Secret trên GitHub/GitLab: mme deploy secret {target_dom}")
-                    continue
-            else:
-                log_message(target_dom, f"⚠️ Webhook chưa có secret, ai cũng gọi deploy được. Tạo secret: mme deploy secret {target_dom}")
+            if not secret:
+                log_message(target_dom, f"LỖI: Từ chối Webhook — target chưa có secret. Bắt buộc tạo trước: mme deploy secret {target_dom}")
+                continue
+            reason = check_signature(secret, self.headers, post_data)
+            if reason:
+                log_message(target_dom, f"LỖI: Từ chối Webhook ({reason}). Kiểm tra ô Secret trên GitHub/GitLab: mme deploy secret {target_dom}")
+                continue
             verified_targets.append((target_dom, target_conf))
 
         if not verified_targets:
