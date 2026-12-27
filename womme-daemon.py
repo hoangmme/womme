@@ -8,6 +8,7 @@ import hashlib
 import time
 import shutil
 import shlex
+import tempfile
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
@@ -148,8 +149,18 @@ def process_deploy(domain, config, trigger_type="Thủ công (mme deploy pull)")
         if build_cmd:
             log_message(domain, f"Đang chạy lệnh Build (user: {php_user}): {build_cmd}")
             run_cmd(f"chown -R {shlex.quote(php_user)}:{shlex.quote(group)} {shlex.quote(new_release_dir)}")
-            build_wrapped = f"runuser -u {shlex.quote(php_user)} -- /bin/bash -lc {shlex.quote(build_cmd)}"
-            success, out = run_cmd(build_wrapped, cwd=new_release_dir)
+            # HOME riêng, tạm: runuser giữ HOME=/root nên npm/composer sẽ lỗi quyền ghi cache.
+            build_home = tempfile.mkdtemp(prefix="mme-build-")
+            try:
+                shutil.chown(build_home, php_user)
+                build_wrapped = (
+                    f"runuser -u {shlex.quote(php_user)} -- env -i HOME={shlex.quote(build_home)} "
+                    f"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 "
+                    f"/bin/bash -lc {shlex.quote(build_cmd)}"
+                )
+                success, out = run_cmd(build_wrapped, cwd=new_release_dir)
+            finally:
+                shutil.rmtree(build_home, ignore_errors=True)
             if not success:
                 log_message(domain, f"LỖI Build: {out}")
                 return False

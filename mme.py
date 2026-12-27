@@ -13,7 +13,7 @@ import shutil
 from datetime import datetime
 
 DEPLOY_CONFIG_FILE = "/etc/wo/mme-deploy.json"
-MME_VERSION = "1.3.3"
+MME_VERSION = "1.3.4"
 
 MAINTENANCE_HTML = """<!DOCTYPE html>
 <html lang="vi">
